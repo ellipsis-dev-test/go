@@ -907,6 +907,150 @@ func preprocess(ctxt *obj.Link, cursym *obj.LSym, newprog obj.ProgAlloc) {
 			p.From.Offset = 0
 		}
 	}
+
+	c.pairLDRSTR()
+}
+
+// movdImmMemInfo describes a plain "AMOVD reg, off(base)" or "AMOVD off(base), reg" Prog.
+// ok is true when p is such an instruction (and a candidate for LDP/STP coalescing).
+type movdImmMemInfo struct {
+	base, reg int16
+	off       int64
+	name      obj.AddrName
+	sym       *obj.LSym
+	isLoad    bool
+	ok        bool
+}
+
+// movdImmMem reports whether p is a plain AMOVD load or store using an
+// immediate-offset addressing form suitable for LDP/STP coalescing.
+func movdImmMem(p *obj.Prog) movdImmMemInfo {
+	if p.As != AMOVD || p.Scond != 0 || p.Reg != 0 {
+		return movdImmMemInfo{}
+	}
+	// Plain load: AMOVD mem, reg.
+	if p.From.Type == obj.TYPE_MEM && p.To.Type == obj.TYPE_REG {
+		a := &p.From
+		if a.Index != 0 {
+			return movdImmMemInfo{}
+		}
+		switch a.Name {
+		case obj.NAME_AUTO, obj.NAME_PARAM, obj.NAME_NONE:
+		default:
+			return movdImmMemInfo{}
+		}
+		return movdImmMemInfo{
+			base: a.Reg, reg: p.To.Reg, off: a.Offset,
+			name: a.Name, sym: a.Sym, isLoad: true, ok: true,
+		}
+	}
+	// Plain store: AMOVD reg, mem.
+	if p.From.Type == obj.TYPE_REG && p.To.Type == obj.TYPE_MEM {
+		a := &p.To
+		if a.Index != 0 {
+			return movdImmMemInfo{}
+		}
+		switch a.Name {
+		case obj.NAME_AUTO, obj.NAME_PARAM, obj.NAME_NONE:
+		default:
+			return movdImmMemInfo{}
+		}
+		return movdImmMemInfo{
+			base: a.Reg, reg: p.From.Reg, off: a.Offset,
+			name: a.Name, sym: a.Sym, isLoad: false, ok: true,
+		}
+	}
+	return movdImmMemInfo{}
+}
+
+// pairLDRSTR fuses strictly-adjacent AMOVD load or store pairs that target
+// the same base register at consecutive 8-byte offsets into a single LDP or
+// STP. This recovers pairings that the SSA-level pair pass can't perform
+// because it runs before regalloc and never sees spill/reload code.
+func (c *ctxt7) pairLDRSTR() {
+	// Collect branch targets. Fusing into the first of a pair whose
+	// second instruction is a branch target would silently change control
+	// flow: paths that branch directly to the second instruction would
+	// skip the work the LDP/STP now does at p's position.
+	branchTarget := map[*obj.Prog]bool{}
+	for p := c.cursym.Func().Text; p != nil; p = p.Link {
+		if t := p.To.Target(); t != nil {
+			branchTarget[t] = true
+		}
+		if t := p.From.Target(); t != nil {
+			branchTarget[t] = true
+		}
+	}
+	for p := c.cursym.Func().Text; p != nil; p = p.Link {
+		q := p.Link
+		if q == nil {
+			continue
+		}
+		if branchTarget[q] {
+			continue
+		}
+		a := movdImmMem(p)
+		if !a.ok {
+			continue
+		}
+		b := movdImmMem(q)
+		if !b.ok || a.isLoad != b.isLoad {
+			continue
+		}
+		if a.base != b.base || a.name != b.name {
+			continue
+		}
+		if a.reg == b.reg {
+			// LDP requires distinct destinations; skip for STP too
+			// since duplicate stores are pointless.
+			continue
+		}
+		var lowOff int64
+		var lowReg, highReg int16
+		switch {
+		case b.off == a.off+8:
+			lowOff, lowReg, highReg = a.off, a.reg, b.reg
+		case a.off == b.off+8:
+			lowOff, lowReg, highReg = b.off, b.reg, a.reg
+		default:
+			continue
+		}
+		// Only fuse when the result encodes as a single LDP/STP.
+		// LDP X-form uses a signed 7-bit immediate scaled by 8, so the
+		// pre-resolution offset must be in [-512, +504] step 8. For
+		// NAME_AUTO/PARAM, the assembler later adds the frame size; we
+		// over-approximate here by allowing the same range, which
+		// covers nearly all spill/reload pairs.
+		if lowOff%8 != 0 || lowOff < -512 || lowOff > 504 {
+			continue
+		}
+		if a.isLoad {
+			// LDP is UNPREDICTABLE if either destination equals the
+			// base register, and the semantics of an LDR pair where the
+			// first load writes the base would also differ from LDP
+			// (LDP reads the address once).
+			if lowReg == a.base || highReg == a.base {
+				continue
+			}
+		}
+		if a.isLoad {
+			p.As = ALDP
+			p.From = obj.Addr{Type: obj.TYPE_MEM, Reg: a.base, Offset: lowOff, Name: a.name, Sym: a.sym}
+			p.To = obj.Addr{Type: obj.TYPE_REGREG, Reg: lowReg, Offset: int64(highReg)}
+		} else {
+			p.As = ASTP
+			p.From = obj.Addr{Type: obj.TYPE_REGREG, Reg: lowReg, Offset: int64(highReg)}
+			p.To = obj.Addr{Type: obj.TYPE_MEM, Reg: a.base, Offset: lowOff, Name: a.name, Sym: a.sym}
+		}
+		nocache(p)
+		// Convert q to a 0-byte ANOP rather than unlinking it so that
+		// branch targets, line-number entries, and inline markers
+		// referencing q remain valid.
+		q.As = obj.ANOP
+		q.From = obj.Addr{}
+		q.To = obj.Addr{}
+		nocache(q)
+	}
 }
 
 func nocache(p *obj.Prog) {

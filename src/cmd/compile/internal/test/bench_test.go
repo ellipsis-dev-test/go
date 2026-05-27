@@ -204,6 +204,39 @@ func containsLeft(strs []string, str string) bool {
 	return false
 }
 
+//go:noinline
+func benchSpillReloadSink() {}
+
+// benchSpillReloadDistinctAutos loads two values from independent pointers
+// (so each is a distinct SSA autotmp), spills both across a call, and
+// returns them as a pair. The SSA pair pass cannot coalesce the two
+// reloads because they have different Aux values; the obj-level
+// coalescer in cmd/internal/obj/arm64 fuses them into a single LDP.
+//
+//go:noinline
+func benchSpillReloadDistinctAutos(p, q *int) (int, int) {
+	a := *p
+	b := *q
+	benchSpillReloadSink()
+	benchSpillReloadSink()
+	return a, b
+}
+
+// BenchmarkSpillReloadPair exercises the spill/reload pattern the
+// cmd/internal/obj/arm64 pair coalescer targets but the SSA pair pass
+// does not. The numbers are not meaningful in absolute terms, but a
+// delta between builds with and without the coalescer reflects the cost
+// of the extra LDR pair (decode bandwidth and icache footprint).
+func BenchmarkSpillReloadPair(b *testing.B) {
+	x, y := 1, 2
+	var s int
+	for b.Loop() {
+		a, c := benchSpillReloadDistinctAutos(&x, &y)
+		s += a + c
+	}
+	globl = int64(s)
+}
+
 // BenchmarkStringEqParamOrder tests that the operand order of string
 // equality comparisons does not affect performance. See issue #74471.
 func BenchmarkStringEqParamOrder(b *testing.B) {

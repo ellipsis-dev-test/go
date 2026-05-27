@@ -6,6 +6,8 @@ package arm64
 
 import (
 	"bytes"
+	"cmd/internal/obj"
+	"cmd/internal/objabi"
 	"fmt"
 	"internal/testenv"
 	"os"
@@ -395,5 +397,193 @@ func TestPCALIGN(t *testing.T) {
 		if !matched {
 			t.Errorf("The %s testing failed!\ninput: %s\noutput: %s\n", test.name, test.code, out)
 		}
+	}
+}
+
+// TestPairLDRSTR exercises the obj-level peephole that fuses adjacent
+// AMOVD load/store pairs into ALDP/ASTP. The pass runs on the linked
+// list of obj.Prog after preprocess, so we drive it directly with
+// hand-constructed Prog chains rather than through the front end.
+func TestPairLDRSTR(t *testing.T) {
+	movdLoad := func(dst, base int16, off int64) *obj.Prog {
+		return &obj.Prog{
+			As:   AMOVD,
+			From: obj.Addr{Type: obj.TYPE_MEM, Reg: base, Offset: off, Name: obj.NAME_AUTO},
+			To:   obj.Addr{Type: obj.TYPE_REG, Reg: dst},
+		}
+	}
+	movdStore := func(src, base int16, off int64) *obj.Prog {
+		return &obj.Prog{
+			As:   AMOVD,
+			From: obj.Addr{Type: obj.TYPE_REG, Reg: src},
+			To:   obj.Addr{Type: obj.TYPE_MEM, Reg: base, Offset: off, Name: obj.NAME_AUTO},
+		}
+	}
+	chain := func(progs ...*obj.Prog) *obj.Prog {
+		for i := 0; i < len(progs)-1; i++ {
+			progs[i].Link = progs[i+1]
+		}
+		return progs[0]
+	}
+	countAs := func(head *obj.Prog) map[obj.As]int {
+		m := map[obj.As]int{}
+		for p := head; p != nil; p = p.Link {
+			m[p.As]++
+		}
+		return m
+	}
+
+	tests := []struct {
+		name     string
+		setup    func() *obj.Prog
+		wantLDP  int
+		wantSTP  int
+		wantMOVD int
+		wantNOP  int
+	}{
+		{
+			name: "adjacent LDRs fuse to LDP",
+			setup: func() *obj.Prog {
+				return chain(
+					movdLoad(REG_R0, REGSP, 16),
+					movdLoad(REG_R1, REGSP, 24),
+				)
+			},
+			wantLDP: 1, wantNOP: 1,
+		},
+		{
+			name: "adjacent STRs fuse to STP",
+			setup: func() *obj.Prog {
+				return chain(
+					movdStore(REG_R0, REGSP, 16),
+					movdStore(REG_R1, REGSP, 24),
+				)
+			},
+			wantSTP: 1, wantNOP: 1,
+		},
+		{
+			name: "reverse-order LDRs fuse to LDP",
+			setup: func() *obj.Prog {
+				// p loads from the higher address, q from the lower.
+				return chain(
+					movdLoad(REG_R0, REGSP, 24),
+					movdLoad(REG_R1, REGSP, 16),
+				)
+			},
+			wantLDP: 1, wantNOP: 1,
+		},
+		{
+			name: "non-adjacent offsets do not fuse",
+			setup: func() *obj.Prog {
+				return chain(
+					movdLoad(REG_R0, REGSP, 16),
+					movdLoad(REG_R1, REGSP, 32),
+				)
+			},
+			wantMOVD: 2,
+		},
+		{
+			name: "different base registers do not fuse",
+			setup: func() *obj.Prog {
+				return chain(
+					movdLoad(REG_R0, REGSP, 16),
+					movdLoad(REG_R1, REG_R28, 24),
+				)
+			},
+			wantMOVD: 2,
+		},
+		{
+			name: "load followed by store does not fuse",
+			setup: func() *obj.Prog {
+				return chain(
+					movdLoad(REG_R0, REGSP, 16),
+					movdStore(REG_R1, REGSP, 24),
+				)
+			},
+			wantMOVD: 2,
+		},
+		{
+			name: "same destination register does not fuse",
+			setup: func() *obj.Prog {
+				return chain(
+					movdLoad(REG_R0, REGSP, 16),
+					movdLoad(REG_R0, REGSP, 24),
+				)
+			},
+			wantMOVD: 2,
+		},
+		{
+			name: "LDP UNPREDICTABLE: first dst equals base",
+			setup: func() *obj.Prog {
+				return chain(
+					movdLoad(REG_R5, REG_R5, 16),
+					movdLoad(REG_R1, REG_R5, 24),
+				)
+			},
+			wantMOVD: 2,
+		},
+		{
+			name: "LDP UNPREDICTABLE: second dst equals base",
+			setup: func() *obj.Prog {
+				return chain(
+					movdLoad(REG_R0, REG_R5, 16),
+					movdLoad(REG_R5, REG_R5, 24),
+				)
+			},
+			wantMOVD: 2,
+		},
+		{
+			name: "skip when second instruction is a branch target",
+			setup: func() *obj.Prog {
+				p1 := movdLoad(REG_R0, REGSP, 16)
+				p2 := movdLoad(REG_R1, REGSP, 24)
+				br := &obj.Prog{As: AB, To: obj.Addr{Type: obj.TYPE_BRANCH}}
+				br.To.SetTarget(p2)
+				return chain(br, p1, p2)
+			},
+			wantMOVD: 2,
+		},
+		{
+			name: "offset out of LDP range does not fuse",
+			setup: func() *obj.Prog {
+				return chain(
+					movdLoad(REG_R0, REGSP, 512),
+					movdLoad(REG_R1, REGSP, 520),
+				)
+			},
+			wantMOVD: 2,
+		},
+		{
+			name: "pre/post-indexed addressing does not fuse",
+			setup: func() *obj.Prog {
+				p1 := movdLoad(REG_R0, REGSP, 16)
+				p1.Scond = C_XPRE
+				return chain(p1, movdLoad(REG_R1, REGSP, 24))
+			},
+			wantMOVD: 2,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			head := tt.setup()
+			cursym := &obj.LSym{Name: "test", Type: objabi.STEXT}
+			cursym.NewFuncInfo().Text = head
+			c := ctxt7{ctxt: &obj.Link{Arch: &Linkarm64}, cursym: cursym}
+			c.pairLDRSTR()
+			got := countAs(head)
+			if got[ALDP] != tt.wantLDP {
+				t.Errorf("ALDP count = %d, want %d", got[ALDP], tt.wantLDP)
+			}
+			if got[ASTP] != tt.wantSTP {
+				t.Errorf("ASTP count = %d, want %d", got[ASTP], tt.wantSTP)
+			}
+			if got[AMOVD] != tt.wantMOVD {
+				t.Errorf("AMOVD count = %d, want %d", got[AMOVD], tt.wantMOVD)
+			}
+			if got[obj.ANOP] != tt.wantNOP {
+				t.Errorf("ANOP count = %d, want %d", got[obj.ANOP], tt.wantNOP)
+			}
+		})
 	}
 }

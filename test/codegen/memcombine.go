@@ -1104,3 +1104,29 @@ func dwstoreOrder(p *struct {
 	p.e = true
 	p.b = b
 }
+
+// --------------------------------------------------- //
+//    Arm64 obj-level spill/reload pair coalescing     //
+// --------------------------------------------------- //
+
+// The SSA pair pass only fuses adjacent loads/stores that share an Aux
+// (i.e. spills/reloads of the same value); regalloc inserts spill code
+// after pair runs. A post-preprocess peephole in cmd/internal/obj/arm64
+// catches the remaining adjacent pairs that target the same base register
+// at consecutive 8-byte offsets. These tests pin down that behavior on
+// patterns the SSA pair pass cannot fuse.
+
+//go:noinline
+func dwpairClobber() {}
+
+// Two distinct values that need to survive a call. SSA pair won't fuse
+// the reloads because they have different Aux values; the obj-level pass
+// coalesces them into a single LDP.
+func dwpairSpillReloadDistinct(p, q *int) (int, int) {
+	a := *p
+	b := *q
+	dwpairClobber()
+	dwpairClobber()
+	// arm64:"LDP "
+	return a, b
+}
